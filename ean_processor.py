@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import time
 from typing import Callable, Optional
 
@@ -16,6 +17,56 @@ from PIL import Image
 from config import HTTP_TIMEOUT
 
 logger = logging.getLogger(__name__)
+
+# ── Trzecie źródło: tabela PowerApps z linkami do miniaturek ───────────────
+# Miniaturki (thumbs, .webp) trzeba przekonwertować na pełne okładki (popups, .jpg).
+# Wzorzec jest zawsze taki sam, więc podmieniamy trzy elementy: domenę,
+# segment ścieżki "thumbs"→"popups" i rozszerzenie ".webp"→".jpg".
+_THUMB_DOMAIN = "cf-tk.statiki.pl"
+_POPUP_DOMAIN = "bigimg.taniaksiazka.pl"
+_THUMB_PATH_SEGMENT = "/images/thumbs/"
+_POPUP_PATH_SEGMENT = "/images/popups/"
+
+_THUMB_URL_PATTERN = re.compile(re.escape(_THUMB_DOMAIN), re.IGNORECASE)
+
+
+def is_thumb_url(url: str) -> bool:
+    """Sprawdza, czy URL pochodzi z 3. źródła (tabela PowerApps z miniaturkami)."""
+    return bool(url) and _THUMB_URL_PATTERN.search(url) is not None
+
+
+def thumb_to_popup(url: str) -> str:
+    """
+    Konwertuje link do miniaturki (3. źródło, tabela PowerApps) na link
+    do pełnej okładki:
+      https://cf-tk.statiki.pl/images/thumbs/177/9788384174647.webp
+      → https://bigimg.taniaksiazka.pl/images/popups/177/9788384174647.jpg
+
+    Jeśli URL nie pasuje do wzorca miniaturki, zwracany jest bez zmian
+    (tak, aby URL-e z pozostałych dwóch źródeł nigdy nie były modyfikowane).
+    """
+    if not is_thumb_url(url):
+        return url
+
+    converted = url.replace(_THUMB_DOMAIN, _POPUP_DOMAIN)
+    converted = converted.replace(_THUMB_PATH_SEGMENT, _POPUP_PATH_SEGMENT)
+    converted = re.sub(r"\.webp$", ".jpg", converted, flags=re.IGNORECASE)
+    return converted
+
+
+def _normalize_urls(urls: list) -> list:
+    """Konwertuje URL-e z 3. źródła (miniaturki), pozostałe zostawia bez zmian."""
+    normalized_urls = []
+    for u in urls:
+        if not isinstance(u, str):
+            continue
+        if is_thumb_url(u):
+            new_u = thumb_to_popup(u)
+            logger.debug("Skonwertowano URL miniaturki: %s → %s", u, new_u)
+            normalized_urls.append(new_u)
+        else:
+            normalized_urls.append(u)
+    return normalized_urls
 
 
 def _send_batch(
@@ -70,11 +121,11 @@ def _normalize_results(raw: dict) -> dict[str, dict]:
     for ean, value in raw.items():
         if isinstance(value, list):
             # Stary format: ["url1", "url2"]
-            normalized[ean] = {"urls": value, "name": ""}
+            normalized[ean] = {"urls": _normalize_urls(value), "name": ""}
         elif isinstance(value, dict):
             # Nowy format: {"urls": [...], "name": "..."}
             normalized[ean] = {
-                "urls": value.get("urls", []),
+                "urls": _normalize_urls(value.get("urls", [])),
                 "name": value.get("name", ""),
             }
         else:
