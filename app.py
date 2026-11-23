@@ -41,9 +41,9 @@ CARDS_PER_ROW = 5
 ITEMS_PER_PAGE = 50
 TEXTAREA_HEIGHT = 180
 
-# Auto-reject thresholds
-AUTO_REJECT_MIN_WIDTH = 300
-AUTO_REJECT_MIN_HEIGHT = 300
+# Auto-reject: minimalna długość KRÓTSZEGO boku okładki (px)
+MIN_SIDE_OPTIONS = [300, 400, 500]
+DEFAULT_MIN_SIDE = 500
 CSS_FILE = Path(__file__).parent / "styles" / "main.css"
 
 # Column name mapping (internal english ↔ display polish)
@@ -107,6 +107,7 @@ class AppState:
     last_eans: str = ""
     last_valid_eans: set[str] = field(default_factory=set)
     strict_ean: bool = False
+    min_side_px: int = DEFAULT_MIN_SIDE
     # ── Optymalizacja grafik ──
     optimization_config: OptimizationConfig = field(
         default_factory=lambda: PRESETS["E-commerce"]
@@ -535,6 +536,21 @@ def main() -> None:
         value=default_text,
     )
 
+    state.min_side_px = st.radio(
+        "📏 Odrzucaj okładki, których krótszy bok ma mniej niż:",
+        options=MIN_SIDE_OPTIONS,
+        index=MIN_SIDE_OPTIONS.index(state.min_side_px)
+        if state.min_side_px in MIN_SIDE_OPTIONS
+        else MIN_SIDE_OPTIONS.index(DEFAULT_MIN_SIDE),
+        format_func=lambda v: f"poniżej {v} px",
+        horizontal=True,
+        help=(
+            "Okładki z krótszym bokiem poniżej wybranego progu są "
+            "automatycznie odrzucane po pobraniu. Zmiana progu działa "
+            "przy kolejnym pobieraniu."
+        ),
+    )
+
     strict_col, _ = st.columns([3, 6])
     with strict_col:
         state.strict_ean = st.checkbox(
@@ -620,7 +636,7 @@ def main() -> None:
                 state.optimization_summary = summary
                 if summary is not None:
                     state.optimized = summary.optimized > 0
-                state.rejected_eans = _auto_reject_low_res(df)
+                state.rejected_eans = _auto_reject_low_res(df, state.min_side_px)
                 st.rerun()
 
     elif submit and not ean_input.strip():
@@ -641,11 +657,12 @@ def main() -> None:
 # ── Processing helpers ────────────────────────────────────────────────────
 
 
-def _auto_reject_low_res(df: pd.DataFrame) -> set[str]:
+def _auto_reject_low_res(df: pd.DataFrame, min_side: int = DEFAULT_MIN_SIDE) -> set[str]:
     """
-    Zwraca zbiór EAN-ów, których rozdzielczość jest poniżej progów
-    AUTO_REJECT_MIN_WIDTH × AUTO_REJECT_MIN_HEIGHT.
-    Rozdzielczość odczytywana z kolumny COL_RESOLUTION jako "WxH" lub "W×H".
+    Zwraca zbiór EAN-ów, których okładka ma krótszy bok mniejszy niż `min_side` px.
+    Rozdzielczość jest odczytywana z kolumny "WxH" / "W×H". Jeśli dostępna jest
+    rozdzielczość oryginału (przed optymalizacją), to ona decyduje — dzięki temu
+    skalowanie w dół przez optymalizator nie wpływa na decyzję.
     """
     rejected: set[str] = set()
     if COL_RESOLUTION not in df.columns or COL_EAN not in df.columns:
@@ -654,7 +671,11 @@ def _auto_reject_low_res(df: pd.DataFrame) -> set[str]:
     for _, row in df.iterrows():
         if str(row.get(COL_STATUS, "")) != "OK":
             continue
-        res = str(row.get(COL_RESOLUTION, "") or "")
+        res = ""
+        if COL_RESOLUTION_BEFORE in df.columns:
+            res = str(row.get(COL_RESOLUTION_BEFORE, "") or "").strip()
+        if not res:
+            res = str(row.get(COL_RESOLUTION, "") or "")
         # obsługuje zarówno "×" (unicode) jak i "x" (ascii)
         parts = res.replace("×", "x").lower().split("x")
         if len(parts) != 2:
@@ -663,7 +684,7 @@ def _auto_reject_low_res(df: pd.DataFrame) -> set[str]:
             w, h = int(parts[0].strip()), int(parts[1].strip())
         except ValueError:
             continue
-        if w < AUTO_REJECT_MIN_WIDTH or h < AUTO_REJECT_MIN_HEIGHT:
+        if min(w, h) < min_side:
             rejected.add(str(row[COL_EAN]))
 
     return rejected
