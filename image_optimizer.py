@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import io
 import logging
-from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Iterable, Optional
 
 import pandas as pd
 from PIL import Image, ImageFilter
@@ -25,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 # Minimalny próg oszczędności — poniżej tej wartości zachowujemy oryginał
 MIN_SAVING_PCT = 15.0
+
+# Liczba wątków optymalizacji (Pillow zwalnia GIL przy dekodowaniu/kodowaniu)
+OPTIMIZE_WORKERS = min(8, (os.cpu_count() or 2) * 2)
 
 @dataclass
 class OptimizationConfig:
@@ -77,8 +82,8 @@ class OptimizationConfig:
 # Preset-y konfiguracji
 PRESETS: dict[str, OptimizationConfig] = {
     "E-commerce": OptimizationConfig(
-        max_width=1500,
-        max_height=1500,
+        max_width=2000,
+        max_height=2000,
         max_file_size_kb=1024,
         jpeg_quality=90,
         webp_quality=90,
@@ -382,6 +387,77 @@ _FORMAT_TO_EXT = {
 }
 
 
+# ── Powiększanie do minimalnego boku ───────────────────────────────────────
+
+def upscale_to_min_side(
+    raw_bytes: bytes,
+    min_side: int,
+    config: Optional[OptimizationConfig] = None,
+) -> tuple[bytes, str, tuple[int, int]]:
+    """
+    Powiększa obraz tak, aby jego KRÓTSZY bok miał dokładnie `min_side` px
+    (proporcje zachowane), a następnie lekko go wyostrza (UnsharpMask),
+    aby zrekompensować zmiękczenie przy powiększaniu.
+
+    Zapis w wysokiej jakości (JPEG/WebP 95, PNG bez strat), aby kolejna
+    optymalizacja nie pogarszała obrazu. Format zostaje zachowany dla
+    JPEG/PNG/WebP; pozostałe (BMP, TIFF, statyczny GIF) → JPEG.
+
+    Returns:
+        (bytes, ext, (width, height)) — ext z kropką, np. ".jpg".
+        Gdy obraz już spełnia minimum, zwraca oryginał bez zmian.
+
+    Raises:
+        ValueError: animowany obraz (nie powiększamy).
+    """
+    cfg = replace(config or OptimizationConfig(), jpeg_quality=95, webp_quality=95)
+
+    with Image.open(io.BytesIO(raw_bytes)) as src:
+        fmt = (src.format or "JPEG").upper()
+        if getattr(src, "is_animated", False):
+            raise ValueError("Animowany obraz — nie powiększam")
+        src.load()
+        img = src.copy()
+
+    width, height = img.size
+    short = min(width, height)
+    if short >= min_side:
+        return raw_bytes, _FORMAT_TO_EXT.get(fmt, ".jpg"), (width, height)
+
+    ratio = min_side / short
+    new_w, new_h = round(width * ratio), round(height * ratio)
+    if width <= height:
+        new_w = min_side
+    else:
+        new_h = min_side
+
+    # Tryby, które Lanczos obsługuje poprawnie
+    if img.mode == "P":
+        img = img.convert("RGBA" if "transparency" in img.info else "RGB")
+    elif img.mode not in ("RGB", "RGBA", "L", "LA"):
+        img = img.convert("RGB")
+
+    resized = img.resize((new_w, new_h), Image.LANCZOS)
+
+    unsharp = ImageFilter.UnsharpMask(radius=1.2, percent=40, threshold=2)
+    if resized.mode in ("RGBA", "LA"):
+        # Wyostrzamy tylko kolor — kanał alfa zostaje nietknięty (bez halo)
+        alpha = resized.getchannel("A")
+        base = resized.convert("RGB" if resized.mode == "RGBA" else "L").filter(unsharp)
+        base.putalpha(alpha)
+        resized = base
+    else:
+        resized = resized.filter(unsharp)
+
+    out_format = fmt if fmt in ("JPEG", "PNG", "WEBP") else "JPEG"
+    data = _save_optimized(resized, out_format, cfg)
+    logger.info(
+        "Powiększono %dx%d → %dx%d (min bok %d px), %s",
+        width, height, new_w, new_h, min_side, out_format,
+    )
+    return data, _FORMAT_TO_EXT.get(out_format, ".jpg"), (new_w, new_h)
+
+
 # ── Główna funkcja optymalizacji pojedynczego obrazu ───────────────────────
 
 def optimize_single_image(
@@ -520,67 +596,95 @@ def optimize_dataframe(
     df: pd.DataFrame,
     config: Optional[OptimizationConfig] = None,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    only_index: Optional[Iterable[Any]] = None,
 ) -> tuple[pd.DataFrame, OptimizationSummary]:
     """
-    Optymalizuje wszystkie obrazy w DataFrame.
+    Optymalizuje obrazy w DataFrame (równolegle, w puli wątków).
 
     Obsługuje zarówno angielskie kolumny (po normalize_columns):
       resolution, file_size, extension
     jak i polskie (legacy):
       rozdzielczość, rozmiar, rozszerzenie
 
-    Modyfikuje kolumny po optymalizacji oraz dodaje:
-    - _was_optimized (bool)
+    Args:
+        only_index: jeśli podane — optymalizowane są TYLKO wiersze o tych
+            etykietach indeksu (np. zaakceptowane, powyżej minimum). Pozostałe
+            nie są ruszane ani liczone w statystykach.
+
+    Dodaje / aktualizuje kolumny:
+    - _was_optimized (bool) — obraz faktycznie zmieniony
+    - _opt_checked   (bool) — wiersz został już przetworzony optymalizatorem
     """
     if config is None:
         config = OptimizationConfig()
 
     summary = OptimizationSummary()
-    total = len(df)
-    summary.total = total
+    df = df.copy()
+    if "_was_optimized" not in df.columns:
+        df["_was_optimized"] = False
+    if "_opt_checked" not in df.columns:
+        df["_opt_checked"] = False
 
     if not config.enabled:
         logger.info("Optymalizacja wyłączona — pomijam.")
-        df = df.copy()
-        df["_was_optimized"] = False
         return df, summary
 
     has_bytes = "_image_bytes" in df.columns
 
-    # Detect which column names exist (English after normalize_columns, or Polish legacy)
     col_status = _find_col(df, "status")
     col_ean = _find_col(df, "ean")
     col_resolution = _find_col(df, "resolution", "rozdzielczość")
     col_file_size = _find_col(df, "file_size", "rozmiar")
     col_extension = _find_col(df, "extension", "rozszerzenie")
 
-    df = df.copy()
-    df["_was_optimized"] = False
+    only_set = set(only_index) if only_index is not None else None
+    scope = [idx for idx in df.index if only_set is None or idx in only_set]
+    summary.total = len(scope)
 
-    for i, (idx, row) in enumerate(df.iterrows()):
-        status = str(row.get(col_status, "")) if col_status else ""
-        if status != "OK":
+    # ── 1. Zbierz zadania (tylko status OK + niepuste bajty) ──
+    work: list[tuple[Any, str, bytes]] = []
+    for idx in scope:
+        status = str(df.at[idx, col_status]) if col_status else ""
+        raw_bytes = df.at[idx, "_image_bytes"] if has_bytes else None
+        if status != "OK" or not isinstance(raw_bytes, bytes) or len(raw_bytes) == 0:
             summary.skipped += 1
-            if progress_callback:
-                progress_callback(i + 1, total)
+            continue
+        ean = str(df.at[idx, col_ean]) if col_ean else ""
+        work.append((idx, ean, raw_bytes))
+
+    done = summary.skipped
+    if progress_callback and done:
+        progress_callback(done, summary.total)
+
+    # ── 2. Optymalizacja równoległa ──
+    outputs: dict[Any, Optional[tuple[bytes, str, OptimizationResult]]] = {}
+    if work:
+        workers = max(1, min(OPTIMIZE_WORKERS, len(work)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(optimize_single_image, raw, ean, config): idx
+                for idx, ean, raw in work
+            }
+            for future in as_completed(future_map):
+                idx = future_map[future]
+                try:
+                    outputs[idx] = future.result()
+                except Exception:  # optimize_single_image łapie własne błędy
+                    logger.exception("Nieoczekiwany błąd optymalizacji (wiersz %s)", idx)
+                    outputs[idx] = None
+                done += 1
+                if progress_callback:
+                    progress_callback(done, summary.total)
+
+    # ── 3. Zastosuj wyniki w DataFrame (w głównym wątku, w stałej kolejności) ──
+    for idx, ean, raw in work:
+        df.at[idx, "_opt_checked"] = True
+        out = outputs.get(idx)
+        if out is None:
+            summary.errors += 1
             continue
 
-        raw_bytes = None
-        if has_bytes:
-            raw_bytes = row.get("_image_bytes")
-
-        if not isinstance(raw_bytes, bytes) or len(raw_bytes) == 0:
-            summary.skipped += 1
-            if progress_callback:
-                progress_callback(i + 1, total)
-            continue
-
-        ean = str(row.get(col_ean, "")) if col_ean else ""
-
-        optimized_bytes, new_ext, result = optimize_single_image(
-            raw_bytes, ean=ean, config=config
-        )
-
+        optimized_bytes, new_ext, result = out
         summary.results.append(result)
 
         if result.error:
@@ -599,11 +703,9 @@ def optimize_dataframe(
             if result.was_converted:
                 summary.converted_count += 1
 
-            # Update DataFrame with optimized bytes
             df.at[idx, "_image_bytes"] = optimized_bytes
             df.at[idx, "_was_optimized"] = True
 
-            # Update metadata columns (use whichever column name exists)
             size_kb = len(optimized_bytes) / 1024
             size_str = (
                 f"{size_kb:.1f} KB" if size_kb < 1024
@@ -617,9 +719,6 @@ def optimize_dataframe(
                 df.at[idx, col_resolution] = res_str
             if new_ext and result.was_converted and col_extension:
                 df.at[idx, col_extension] = new_ext.lstrip(".").upper()
-
-        if progress_callback:
-            progress_callback(i + 1, total)
 
     logger.info(
         "Optymalizacja zakończona: %d zoptymalizowanych, %d pominiętych, "

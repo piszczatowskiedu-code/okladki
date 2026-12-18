@@ -11,6 +11,7 @@ import base64
 import logging
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -32,6 +33,7 @@ TIMEOUT_SECONDS = 120
 MAX_RETRIES = 2
 BATCH_SIZE = 10
 DOWNLOAD_TIMEOUT = 30
+EXPORT_PARALLEL = 3  # ile batchy wysyłać do webhooka równocześnie
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +269,65 @@ def send_batch_to_onedrive(
         return {"status": "ok", "message": response.text}
 
 
+def _send_batch_with_retry(
+    batch: list[dict[str, str]],
+    batch_num: int,
+    webhook_url: str,
+    client: httpx.Client,
+) -> None:
+    """
+    Wysyła jeden batch z ponawianiem (timeout / błąd połączenia).
+    Błędy HTTP (4xx/5xx) nie są ponawiane. Rzuca wyjątek po wyczerpaniu prób.
+    """
+    logger.info("Wysyłanie batcha %d (%d obrazów)...", batch_num, len(batch))
+
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            result = send_batch_to_onedrive(batch, webhook_url, client)
+            logger.info("Batch %d wysłany: %s", batch_num, result)
+            return
+
+        except httpx.TimeoutException as exc:
+            if attempt < MAX_RETRIES:
+                wait = (attempt + 1) * 2
+                logger.warning(
+                    "Timeout batch %d, próba %d/%d — czekam %ds",
+                    batch_num, attempt + 1, MAX_RETRIES, wait,
+                )
+                time.sleep(wait)
+            else:
+                logger.error(
+                    "Timeout batch %d po %d próbach", batch_num, MAX_RETRIES + 1
+                )
+                raise TimeoutError(
+                    f"Webhook timeout dla batcha {batch_num}"
+                ) from exc
+
+        except httpx.HTTPStatusError as exc:
+            logger.error(
+                "HTTP %d przy batchu %d: %s",
+                exc.response.status_code, batch_num, exc,
+            )
+            raise  # Nie retry przy 4xx/5xx
+
+        except httpx.RequestError as exc:
+            if attempt < MAX_RETRIES:
+                wait = (attempt + 1) * 2
+                logger.warning(
+                    "Connection error batch %d, próba %d/%d",
+                    batch_num, attempt + 1, MAX_RETRIES,
+                )
+                time.sleep(wait)
+            else:
+                logger.error(
+                    "Connection error batch %d po %d próbach",
+                    batch_num, MAX_RETRIES + 1,
+                )
+                raise ConnectionError(
+                    f"Nie można połączyć z webhookiem (batch {batch_num})"
+                ) from exc
+
+
 # ── Main export function ──────────────────────────────────────────────────
 
 def export_to_onedrive(
@@ -318,78 +379,39 @@ def export_to_onedrive(
         logger.warning("Brak obrazów do wysłania.")
         return {"sent": 0, "errors": total_errors, "batches": 0}
 
-    # Wysyłaj w batchach do webhooka
+    # Wysyłaj w batchach do webhooka (kilka naraz)
+    batches = [images[i : i + batch_size] for i in range(0, len(images), batch_size)]
     logger.info(
-        "Wysyłanie %d obrazów w batchach po %d...",
-        len(images), batch_size,
+        "Wysyłanie %d obrazów w %d batchach po %d (równolegle: %d)...",
+        len(images), len(batches), batch_size, EXPORT_PARALLEL,
     )
 
+    fatal_exc: Optional[Exception] = None
+    workers = max(1, min(EXPORT_PARALLEL, len(batches)))
+
     with httpx.Client(timeout=TIMEOUT_SECONDS) as client:
-        for i in range(0, len(images), batch_size):
-            batch = images[i : i + batch_size]
-            batch_num = i // batch_size + 1
-
-            logger.info(
-                "Wysyłanie batcha %d (%d obrazów)...",
-                batch_num, len(batch),
-            )
-
-            for attempt in range(MAX_RETRIES + 1):
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(
+                    _send_batch_with_retry, batch, num, webhook_url, client
+                ): batch
+                for num, batch in enumerate(batches, start=1)
+            }
+            for future in as_completed(future_map):
+                batch = future_map[future]
                 try:
-                    result = send_batch_to_onedrive(
-                        batch, webhook_url, client
-                    )
+                    future.result()
                     total_sent += len(batch)
                     batches_sent += 1
-                    logger.info(
-                        "Batch %d wysłany: %s", batch_num, result
-                    )
-                    break
-
-                except httpx.TimeoutException as exc:
-                    if attempt < MAX_RETRIES:
-                        wait = (attempt + 1) * 2
-                        logger.warning(
-                            "Timeout batch %d, próba %d/%d — czekam %ds",
-                            batch_num, attempt + 1, MAX_RETRIES, wait,
-                        )
-                        time.sleep(wait)
-                    else:
-                        logger.error(
-                            "Timeout batch %d po %d próbach",
-                            batch_num, MAX_RETRIES + 1,
-                        )
-                        total_errors += len(batch)
-                        raise TimeoutError(
-                            f"Webhook timeout dla batcha {batch_num}"
-                        ) from exc
-
-                except httpx.HTTPStatusError as exc:
-                    logger.error(
-                        "HTTP %d przy batchu %d: %s",
-                        exc.response.status_code, batch_num, exc,
-                    )
+                except (TimeoutError, ConnectionError) as exc:
                     total_errors += len(batch)
-                    break  # Nie retry przy 4xx/5xx
+                    fatal_exc = exc
+                except Exception:
+                    total_errors += len(batch)  # HTTP 4xx/5xx — już zalogowane
 
-                except httpx.RequestError as exc:
-                    if attempt < MAX_RETRIES:
-                        wait = (attempt + 1) * 2
-                        logger.warning(
-                            "Connection error batch %d, próba %d/%d",
-                            batch_num, attempt + 1, MAX_RETRIES,
-                        )
-                        time.sleep(wait)
-                    else:
-                        logger.error(
-                            "Connection error batch %d po %d próbach",
-                            batch_num, MAX_RETRIES + 1,
-                        )
-                        total_errors += len(batch)
-                        raise ConnectionError(
-                            f"Nie można połączyć z webhookiem "
-                            f"(batch {batch_num})"
-                        ) from exc
+    # Jeśli nic nie poszło przez timeout/połączenie — zachowaj dawne zachowanie
+    if total_sent == 0 and fatal_exc is not None:
+        raise fatal_exc
 
     logger.info(
         "Export zakończony: wysłano=%d, błędy=%d, batchy=%d",

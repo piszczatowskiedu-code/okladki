@@ -5,6 +5,7 @@ analizuje je i eksportuje do OneDrive.
 """
 
 import io
+import json
 import re
 import logging
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from urllib.parse import urlparse
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 from config import (
     WEBHOOK_URL_FETCH,
@@ -31,6 +33,7 @@ from image_optimizer import (
     OptimizationConfig,
     OptimizationSummary,
     optimize_dataframe,
+    upscale_to_min_side,
     PRESETS,
 )
 
@@ -44,6 +47,8 @@ TEXTAREA_HEIGHT = 180
 # Auto-reject: minimalna długość KRÓTSZEGO boku okładki (px)
 MIN_SIDE_OPTIONS = [300, 400, 500]
 DEFAULT_MIN_SIDE = 500
+# Ile px brakującego krótszego boku wolno „dociągnąć” powiększeniem w locie
+UPSCALE_TOLERANCE_PX = 50
 CSS_FILE = Path(__file__).parent / "styles" / "main.css"
 
 # Column name mapping (internal english ↔ display polish)
@@ -108,6 +113,10 @@ class AppState:
     last_valid_eans: set[str] = field(default_factory=set)
     strict_ean: bool = False
     min_side_px: int = DEFAULT_MIN_SIDE
+    upscale_near_min: bool = True
+    # Cache: pozwala nie pytać ponownie webhooka, gdy zmieniły się tylko ustawienia
+    last_url_map: dict = field(default_factory=dict)
+    last_settings_sig: str = ""
     # ── Optymalizacja grafik ──
     optimization_config: OptimizationConfig = field(
         default_factory=lambda: PRESETS["E-commerce"]
@@ -178,19 +187,38 @@ class AnalysisStats:
     total: int
     ok: int
     errors: int
-    accepted: int
     missing: int
-    optimized: int
+    rejected: int   # OK, ale odrzucone (za małe / ręcznie)
+    accepted: int   # OK i NIEodrzucone — to faktycznie trafi do eksportu
+    optimized: int  # spośród zaakceptowanych
+    upscaled: int   # spośród zaakceptowanych
 
 
 def compute_stats(df: pd.DataFrame, rejected_eans: set[str]) -> AnalysisStats:
     total = len(df)
-    ok = int((df[COL_STATUS] == "OK").sum())
+    ok_mask = df[COL_STATUS] == "OK"
+    ok = int(ok_mask.sum())
     missing = int((df[COL_STATUS] == "brak obrazu").sum())
     errors = total - ok - missing
-    accepted = len(df[~df[COL_EAN].isin(rejected_eans)])
-    optimized = int(df.get("_was_optimized", pd.Series(False)).sum()) if "_was_optimized" in df.columns else 0
-    return AnalysisStats(total=total, ok=ok, errors=errors, accepted=accepted, missing=missing, optimized=optimized)
+
+    rejected_mask = ok_mask & df[COL_EAN].astype(str).isin(rejected_eans)
+    accepted_mask = ok_mask & ~rejected_mask
+
+    def _count(col: str) -> int:
+        if col not in df.columns:
+            return 0
+        return int((accepted_mask & df[col].fillna(False).astype(bool)).sum())
+
+    return AnalysisStats(
+        total=total,
+        ok=ok,
+        errors=errors,
+        missing=missing,
+        rejected=int(rejected_mask.sum()),
+        accepted=int(accepted_mask.sum()),
+        optimized=_count("_was_optimized"),
+        upscaled=_count("_was_upscaled"),
+    )
 
 
 def render_stats_html(s: AnalysisStats) -> str:
@@ -207,6 +235,10 @@ def render_stats_html(s: AnalysisStats) -> str:
             + '</div>'
         )
 
+    upscaled_box = ""
+    if s.upscaled > 0:
+        upscaled_box = make_box('🔍', 'Powiększone', str(s.upscaled), 'blue')
+
     optimized_box = ""
     if s.optimized > 0:
         optimized_box = make_box('⚡', 'Zoptymalizowane', str(s.optimized), 'purple')
@@ -216,7 +248,9 @@ def render_stats_html(s: AnalysisStats) -> str:
         + make_box('✅', 'OK', str(s.ok), 'green')
         + make_box('📭', 'Brak grafiki', str(s.missing), 'orange')
         + make_box('❌', 'Błędy', str(s.errors), 'red')
+        + make_box('🗑', 'Odrzucone', str(s.rejected), 'orange')
         + make_box('✓', 'Zaakceptowane', str(s.accepted), 'default')
+        + upscaled_box
         + optimized_box
     )
 
@@ -243,6 +277,7 @@ def render_product_card_html(row: pd.Series, is_rejected: bool) -> str:
     extension_before = html_escape(str(row.get(COL_EXTENSION_BEFORE, "") or ""))
 
     was_optimized = bool(row.get("_was_optimized", False))
+    was_upscaled = bool(row.get("_was_upscaled", False))
 
     # Status badge
     if status == "OK":
@@ -259,6 +294,7 @@ def render_product_card_html(row: pd.Series, is_rejected: bool) -> str:
 
     # Optimized badge
     opt_badge = "<span class='badge badge-opt'>⚡ OPT</span>" if was_optimized else ""
+    up_badge = "<span class='badge badge-opt'>🔍 UP</span>" if was_upscaled else ""
 
     # Image area
     if status == "OK" and url:
@@ -284,7 +320,7 @@ def render_product_card_html(row: pd.Series, is_rejected: bool) -> str:
         )
 
     # Meta section — before/after if optimized, otherwise just current
-    if was_optimized and (resolution_before or file_size_before):
+    if (was_optimized or was_upscaled) and (resolution_before or file_size_before):
         meta_html = _render_before_after_meta(
             resolution_before, file_size_before, extension_before,
             resolution, file_size, extension,
@@ -317,7 +353,7 @@ def render_product_card_html(row: pd.Series, is_rejected: bool) -> str:
         f"  <div class='card-body'>"
         f"    <div class='card-header'>"
         f"      <span class='card-ean'>{ean}</span>"
-        f"      <div class='card-badges'>{badge}{opt_badge}</div>"
+        f"      <div class='card-badges'>{badge}{up_badge}{opt_badge}</div>"
         f"    </div>"
         f"    {name_html}"
         f"    {meta_html}"
@@ -424,7 +460,7 @@ def render_optimization_config_panel(state: AppState) -> OptimizationConfig:
             f"WebP {config.webp_quality}%",
             expanded=False,
         ):
-            col1, col2, col3 = st.columns(3)
+            col1, col2 = st.columns(2)
 
             with col1:
                 st.markdown("##### 📐 Rozdzielczość")
@@ -437,7 +473,7 @@ def render_optimization_config_panel(state: AppState) -> OptimizationConfig:
                     value=config.max_height, step=100, key="opt_max_h",
                 )
 
-            with col2:
+            with col1:
                 st.markdown("##### 🎨 Jakość kompresji")
                 jpeg_q = st.slider(
                     "JPEG quality", min_value=30, max_value=100,
@@ -452,7 +488,7 @@ def render_optimization_config_panel(state: AppState) -> OptimizationConfig:
                     value=config.max_file_size_kb, step=100, key="opt_max_size",
                 )
 
-            with col3:
+            with col2:
                 st.markdown("##### 🔧 Opcje")
                 convert_bmp = st.checkbox("BMP → JPEG", value=config.convert_bmp_to_jpeg, key="opt_bmp")
                 convert_tiff = st.checkbox("TIFF → JPEG", value=config.convert_tiff_to_jpeg, key="opt_tiff")
@@ -478,7 +514,6 @@ def render_optimization_config_panel(state: AppState) -> OptimizationConfig:
                 progressive_jpeg=progressive,
             )
 
-    st.markdown("</div>", unsafe_allow_html=True)
     return config
 
 
@@ -513,11 +548,7 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    # ── OPTIMIZATION CONFIG PANEL (moved to top) ──────────────────────
-    opt_config = render_optimization_config_panel(state)
-    state.optimization_config = opt_config
-
-    # ── Section 1: Input ──────────────────────────────────────────────
+    # ── Section 1: EAN-y (lewa kolumna) + ustawienia (prawa kolumna) ────
     st.markdown(
         '<div class="section-card">'
         '<div class="section-title">'
@@ -526,33 +557,43 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    default_text = state.last_eans
+    left_col, right_col = st.columns([3, 2], gap="large")
 
-    ean_input = st.text_area(
-        label="Kody EAN (jeden na linię)",
-        height=TEXTAREA_HEIGHT,
-        placeholder="5901234123457\n5901234123458\n5901234123459\n...",
-        label_visibility="collapsed",
-        value=default_text,
-    )
+    # Prawą kolumnę wypełniamy PIERWSZĄ (o położeniu decyduje kolejność
+    # utworzenia kolumn, nie kolejność kodu) — dzięki temu podgląd walidacji
+    # po lewej widzi aktualny stan checkboxa „ścisła walidacja”.
+    with right_col:
+        st.markdown("##### ⚙️ Ustawienia")
 
-    state.min_side_px = st.radio(
-        "📏 Odrzucaj okładki, których krótszy bok ma mniej niż:",
-        options=MIN_SIDE_OPTIONS,
-        index=MIN_SIDE_OPTIONS.index(state.min_side_px)
-        if state.min_side_px in MIN_SIDE_OPTIONS
-        else MIN_SIDE_OPTIONS.index(DEFAULT_MIN_SIDE),
-        format_func=lambda v: f"poniżej {v} px",
-        horizontal=True,
-        help=(
-            "Okładki z krótszym bokiem poniżej wybranego progu są "
-            "automatycznie odrzucane po pobraniu. Zmiana progu działa "
-            "przy kolejnym pobieraniu."
-        ),
-    )
+        opt_config = render_optimization_config_panel(state)
+        state.optimization_config = opt_config
 
-    strict_col, _ = st.columns([3, 6])
-    with strict_col:
+        state.min_side_px = st.radio(
+            "📏 Odrzucaj okładki, których krótszy bok ma mniej niż:",
+            options=MIN_SIDE_OPTIONS,
+            index=MIN_SIDE_OPTIONS.index(state.min_side_px)
+            if state.min_side_px in MIN_SIDE_OPTIONS
+            else MIN_SIDE_OPTIONS.index(DEFAULT_MIN_SIDE),
+            format_func=lambda v: f"poniżej {v} px",
+            horizontal=True,
+            help=(
+                "Okładki z krótszym bokiem poniżej wybranego progu są "
+                "automatycznie odrzucane po pobraniu (jeszcze przed optymalizacją). "
+                "Zmiana progu działa przy kolejnym pobieraniu."
+            ),
+        )
+
+        state.upscale_near_min = st.checkbox(
+            f"🔍 Powiększ okładki, którym brakuje do progu max {UPSCALE_TOLERANCE_PX} px",
+            value=state.upscale_near_min,
+            help=(
+                f"Jeśli krótszy bok mieści się w przedziale "
+                f"{state.min_side_px - UPSCALE_TOLERANCE_PX}–{state.min_side_px - 1} px, "
+                f"grafika jest powiększana do {state.min_side_px} px "
+                "(Lanczos + lekkie wyostrzenie) i akceptowana zamiast odrzucana."
+            ),
+        )
+
         state.strict_ean = st.checkbox(
             "🔒 Ścisła walidacja EAN (cyfra kontrolna)",
             value=state.strict_ean,
@@ -562,21 +603,30 @@ def main() -> None:
             ),
         )
 
-    col_btn, col_info = st.columns([1, 4])
-    with col_btn:
-        submit = st.button("Wyślij i pobierz", use_container_width=True)
-    with col_info:
-        if ean_input.strip():
-            valid_preview, invalid_preview = parse_eans(
-                ean_input, strict=state.strict_ean
-            )
-            parts: list[str] = [
-                f"Wykryto **{len(valid_preview)}** poprawnych kodów EAN"
-            ]
-            if invalid_preview:
-                parts.append(f"⚠️ {len(invalid_preview)} nieprawidłowych")
-            parts.append(f"Batch size: {BATCH_SIZE}")
-            st.caption(" · ".join(parts))
+    with left_col:
+        ean_input = st.text_area(
+            label="Kody EAN (jeden na linię)",
+            height=TEXTAREA_HEIGHT,
+            placeholder="5901234123457\n5901234123458\n5901234123459\n...",
+            label_visibility="collapsed",
+            value=state.last_eans,
+        )
+
+        col_btn, col_info = st.columns([2, 3], gap="small")
+        with col_btn:
+            submit = st.button("Wyślij i pobierz", use_container_width=True)
+        with col_info:
+            if ean_input.strip():
+                valid_preview, invalid_preview = parse_eans(
+                    ean_input, strict=state.strict_ean
+                )
+                parts: list[str] = [
+                    f"Wykryto **{len(valid_preview)}** poprawnych kodów EAN"
+                ]
+                if invalid_preview:
+                    parts.append(f"⚠️ {len(invalid_preview)} nieprawidłowych")
+                parts.append(f"Batch size: {BATCH_SIZE}")
+                st.caption(" · ".join(parts))
 
     st.markdown("</div>", unsafe_allow_html=True)
 
@@ -606,14 +656,18 @@ def main() -> None:
                 f"Podano: {len(valid_eans)}."
             )
         else:
-            # Sprawdź czy to te same EAN-y co ostatnie zapytanie
-            if (
+            same_eans = (
                 state.results_df is not None
                 and set(valid_eans) == state.last_valid_eans
-            ):
+            )
+            settings_sig = repr(
+                (state.min_side_px, state.upscale_near_min, opt_config)
+            )
+
+            if same_eans and settings_sig == state.last_settings_sig:
                 st.info(
-                    "ℹ️ Już pobrano wyniki dla tych EAN-ów. "
-                    "Zmień listę, aby pobrać ponownie."
+                    "ℹ️ Już pobrano wyniki dla tych EAN-ów przy tych samych "
+                    "ustawieniach. Zmień listę lub ustawienia, aby pobrać ponownie."
                 )
             else:
                 state.last_eans = ean_input
@@ -622,21 +676,32 @@ def main() -> None:
                 state.optimization_summary = None
                 state.optimized = False
 
-                ean_url_map = _fetch_urls(valid_eans)
-                if ean_url_map is None:
-                    st.stop()
+                if same_eans and state.last_url_map:
+                    # Zmieniły się tylko ustawienia — nie pytamy ponownie Power Automate
+                    ean_url_map = state.last_url_map
+                else:
+                    ean_url_map = _fetch_urls(valid_eans)
+                    if ean_url_map is None:
+                        st.stop()
 
-                # Analyze + optimize inline
-                df, summary = _analyze_and_optimize(valid_eans, ean_url_map, opt_config)
-                if df is None:
+                outcome = _analyze_and_optimize(
+                    valid_eans,
+                    ean_url_map,
+                    opt_config,
+                    min_side=state.min_side_px,
+                    upscale=state.upscale_near_min,
+                )
+                if outcome is None:
                     st.stop()
+                df, summary, rejected = outcome
 
                 state.results_df = df
                 state.last_valid_eans = set(valid_eans)
+                state.last_url_map = ean_url_map
+                state.last_settings_sig = settings_sig
                 state.optimization_summary = summary
-                if summary is not None:
-                    state.optimized = summary.optimized > 0
-                state.rejected_eans = _auto_reject_low_res(df, state.min_side_px)
+                state.optimized = summary is not None and summary.optimized > 0
+                state.rejected_eans = rejected
                 st.rerun()
 
     elif submit and not ean_input.strip():
@@ -657,37 +722,113 @@ def main() -> None:
 # ── Processing helpers ────────────────────────────────────────────────────
 
 
-def _auto_reject_low_res(df: pd.DataFrame, min_side: int = DEFAULT_MIN_SIDE) -> set[str]:
+def _parse_resolution(res: object) -> Optional[tuple[int, int]]:
+    """„800×600” / „800x600” → (800, 600); None gdy nie da się sparsować."""
+    parts = str(res or "").replace("×", "x").lower().split("x")
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0].strip()), int(parts[1].strip())
+    except ValueError:
+        return None
+
+
+def _format_size(n_bytes: int) -> str:
+    kb = n_bytes / 1024
+    return f"{kb:.1f} KB" if kb < 1024 else f"{kb / 1024:.2f} MB"
+
+
+def _classify_by_min_side(
+    df: pd.DataFrame, min_side: int, upscale: bool
+) -> tuple[set[str], list]:
     """
-    Zwraca zbiór EAN-ów, których okładka ma krótszy bok mniejszy niż `min_side` px.
-    Rozdzielczość jest odczytywana z kolumny "WxH" / "W×H". Jeśli dostępna jest
-    rozdzielczość oryginału (przed optymalizacją), to ona decyduje — dzięki temu
-    skalowanie w dół przez optymalizator nie wpływa na decyzję.
+    Dzieli wiersze OK wg krótszego boku (rozdzielczość ORYGINAŁU — wywoływane
+    przed optymalizacją):
+      • krótszy bok ≥ min_side                       → bez zmian,
+      • upscale i brakuje ≤ UPSCALE_TOLERANCE_PX     → do powiększenia,
+      • w pozostałych przypadkach                    → odrzucone.
+
+    Zwraca (rejected_eans, indeksy_do_powiększenia).
     """
     rejected: set[str] = set()
+    to_upscale: list = []
     if COL_RESOLUTION not in df.columns or COL_EAN not in df.columns:
-        return rejected
+        return rejected, to_upscale
 
-    for _, row in df.iterrows():
+    for idx, row in df.iterrows():
         if str(row.get(COL_STATUS, "")) != "OK":
             continue
-        res = ""
-        if COL_RESOLUTION_BEFORE in df.columns:
-            res = str(row.get(COL_RESOLUTION_BEFORE, "") or "").strip()
-        if not res:
-            res = str(row.get(COL_RESOLUTION, "") or "")
-        # obsługuje zarówno "×" (unicode) jak i "x" (ascii)
-        parts = res.replace("×", "x").lower().split("x")
-        if len(parts) != 2:
+        dims = _parse_resolution(row.get(COL_RESOLUTION))
+        if dims is None:
             continue
-        try:
-            w, h = int(parts[0].strip()), int(parts[1].strip())
-        except ValueError:
+        short = min(dims)
+        if short >= min_side:
             continue
-        if min(w, h) < min_side:
+        if upscale and short >= min_side - UPSCALE_TOLERANCE_PX:
+            to_upscale.append(idx)
+        else:
             rejected.add(str(row[COL_EAN]))
 
-    return rejected
+    return rejected, to_upscale
+
+
+def _apply_upscale(
+    df: pd.DataFrame, indices: list, min_side: int
+) -> tuple[int, set[str]]:
+    """
+    Powiększa wskazane wiersze do `min_side` (Lanczos + lekkie wyostrzenie) i
+    aktualizuje bajty oraz metadane. Zwraca (liczba_powiększonych, EAN-y_z_błędem).
+    """
+    done = 0
+    failed: set[str] = set()
+
+    for idx in indices:
+        ean = str(df.at[idx, COL_EAN])
+        raw = df.at[idx, "_image_bytes"]
+        if not isinstance(raw, bytes) or not raw:
+            failed.add(ean)
+            continue
+        try:
+            new_bytes, ext, (w, h) = upscale_to_min_side(raw, min_side)
+        except Exception as exc:
+            logger.warning("Nie udało się powiększyć EAN %s: %s", ean, exc)
+            failed.add(ean)
+            continue
+
+        df.at[idx, "_image_bytes"] = new_bytes
+        df.at[idx, COL_RESOLUTION] = f"{w}×{h}"
+        df.at[idx, COL_FILE_SIZE] = _format_size(len(new_bytes))
+        df.at[idx, "_was_upscaled"] = True
+
+        new_ext = ext.lstrip(".").upper()
+        old_ext = str(df.at[idx, COL_EXTENSION] or "").upper()
+        same_family = new_ext in ("JPG", "JPEG") and old_ext in ("JPG", "JPEG")
+        if new_ext != old_ext and not same_family:
+            df.at[idx, COL_EXTENSION] = new_ext
+        done += 1
+
+    return done, failed
+
+
+def _optimize_pending(state: AppState, accepted_ok: pd.DataFrame) -> pd.DataFrame:
+    """
+    Przed eksportem dopasowuje optymalizację do ręcznych zmian: grafiki, które
+    odrzuciliśmy (więc nie były optymalizowane), a użytkownik je potem
+    zaakceptował, zostają zoptymalizowane teraz.
+    """
+    df = state.results_df
+    if df is None or "_opt_checked" not in df.columns:
+        return accepted_ok
+
+    pending = accepted_ok.index[~accepted_ok["_opt_checked"].astype(bool)]
+    if len(pending) == 0:
+        return accepted_ok
+
+    new_df, _ = optimize_dataframe(
+        df, config=state.optimization_config, only_index=set(pending)
+    )
+    state.results_df = new_df
+    return new_df.loc[accepted_ok.index]
 
 
 def _fetch_urls(
@@ -712,73 +853,149 @@ def _analyze_and_optimize(
     eans: list[str],
     ean_url_map: dict[str, dict],
     opt_config: OptimizationConfig,
-) -> tuple[Optional[pd.DataFrame], Optional[OptimizationSummary]]:
+    min_side: int,
+    upscale: bool,
+) -> Optional[tuple[pd.DataFrame, Optional[OptimizationSummary], set[str]]]:
     """
-    Download, analyze, and immediately optimize images inline.
-    Returns (normalized DataFrame, OptimizationSummary) or (None, None) on error.
+    Pipeline: pobranie i analiza → filtr minimalnego boku (z opcjonalnym
+    powiększeniem) → optymalizacja WYŁĄCZNIE zaakceptowanych grafik.
+
+    Zwraca (DataFrame, OptimizationSummary | None, rejected_eans)
+    albo None w razie błędu.
     """
-    # Step 1: Download & analyze
-    spinner_msg = "Pobieranie i analiza grafik..."
-    if opt_config.enabled:
-        spinner_msg = "Pobieranie, analiza i optymalizacja grafik w locie..."
+    with st.spinner("Pobieranie, filtrowanie i optymalizacja grafik..."):
+        progress_bar = st.progress(0.0)
 
-    with st.spinner(spinner_msg):
-        progress_bar = st.progress(0)
-
-        def on_progress(done: int, total: int) -> None:
-            # Allocate 70% for download, 30% for optimization
-            progress_bar.progress(int((done / max(total, 1)) * 0.7))
+        def on_download(done: int, total: int) -> None:
+            progress_bar.progress(min(1.0, 0.6 * done / max(total, 1)))
 
         try:
             records = analyze_images_parallel(
                 eans=eans,
                 ean_url_map=ean_url_map,
-                progress_callback=on_progress,
+                progress_callback=on_download,
             )
         except Exception as exc:
             st.error(f"❌ {user_error_message(exc)}")
             logger.exception("Błąd analyze_images_parallel")
-            return None, None
+            return None
 
-        df = pd.DataFrame(records)
-        df = normalize_columns(df)
+        df = normalize_columns(pd.DataFrame(records))
 
         summary: Optional[OptimizationSummary] = None
+        rejected: set[str] = set()
+        n_upscaled = 0
 
-        if opt_config.enabled and not df.empty:
-            # Save original metadata BEFORE optimization
+        if not df.empty:
+            # Oryginalne metadane (do porównania przed → po)
             df[COL_RESOLUTION_BEFORE] = df[COL_RESOLUTION].copy()
             df[COL_FILE_SIZE_BEFORE] = df[COL_FILE_SIZE].copy()
             df[COL_EXTENSION_BEFORE] = df[COL_EXTENSION].copy()
+            df["_was_upscaled"] = False
 
-            def on_opt_progress(done: int, total: int) -> None:
-                base = 0.7
-                progress_bar.progress(base + int((done / max(total, 1)) * 0.3))
+            # 1) Filtr minimalnego boku — PRZED optymalizacją
+            rejected, to_upscale = _classify_by_min_side(df, min_side, upscale)
+
+            # 2) Powiększenie „prawie wystarczających” grafik
+            if to_upscale:
+                progress_bar.progress(0.65)
+                n_upscaled, failed = _apply_upscale(df, to_upscale, min_side)
+                rejected |= failed
+
+            # 3) Optymalizacja tylko zaakceptowanych (OK i nieodrzuconych)
+            keep_idx = set(
+                df.index[
+                    (df[COL_STATUS] == "OK")
+                    & ~df[COL_EAN].astype(str).isin(rejected)
+                ]
+            )
+
+            def on_optimize(done: int, total: int) -> None:
+                progress_bar.progress(min(1.0, 0.7 + 0.3 * done / max(total, 1)))
 
             df, summary = optimize_dataframe(
-                df, config=opt_config, progress_callback=on_opt_progress,
+                df,
+                config=opt_config,
+                progress_callback=on_optimize,
+                only_index=keep_idx,
             )
-        else:
-            # No optimization — still add before columns as empty
-            df[COL_RESOLUTION_BEFORE] = ""
-            df[COL_FILE_SIZE_BEFORE] = ""
-            df[COL_EXTENSION_BEFORE] = ""
 
         progress_bar.progress(1.0)
 
-    # Success message
-    ok_count = int((df[COL_STATUS] == "OK").sum()) if COL_STATUS in df.columns else 0
-    if opt_config.enabled and summary and summary.optimized > 0:
-        st.success(
-            f"✅ Pobrano **{ok_count}** grafik · "
-            f"Zoptymalizowano **{summary.optimized}** · "
-            f"Oszczędność: **{summary.total_saved_kb:.0f} KB** "
-            f"(**{summary.total_saved_pct:.1f}%**)"
-        )
-    else:
-        st.success(f"✅ Pobrano i przeanalizowano **{ok_count}** grafik.")
+    # Podsumowanie
+    if COL_STATUS in df.columns and not df.empty:
+        ok_mask = df[COL_STATUS] == "OK"
+        ok_count = int(ok_mask.sum())
+        n_rejected = int((ok_mask & df[COL_EAN].astype(str).isin(rejected)).sum())
+        parts = [f"Pobrano **{ok_count}** grafik", f"odrzucono **{n_rejected}**"]
+        if n_upscaled:
+            parts.append(f"powiększono **{n_upscaled}**")
+        if summary and summary.optimized > 0:
+            parts.append(
+                f"zoptymalizowano **{summary.optimized}** "
+                f"(−{summary.total_saved_kb:.0f} KB, {summary.total_saved_pct:.1f}%)"
+            )
+        st.success("✅ " + " · ".join(parts))
 
-    return df, summary
+    return df, summary, rejected
+
+
+def render_copy_button(text: str, count: int, label: str = "📋 Skopiuj EAN-y") -> None:
+    """
+    Przycisk kopiujący tekst do schowka (st.button nie ma dostępu do schowka
+    przeglądarki). navigator.clipboard + awaryjnie execCommand('copy'), który
+    działa także w iframe bez uprawnień clipboard-write.
+    """
+    payload = json.dumps(text).replace("</", "<\\/")
+    html = """
+    <style>
+      html, body { margin: 0; background: transparent; }
+      button {
+        width: 100%; height: 40px; box-sizing: border-box; cursor: pointer;
+        font: 500 14px/1 "Source Sans Pro", -apple-system, "Segoe UI", sans-serif;
+        color: #e5e7eb; background: rgba(255,255,255,0.05);
+        border: 1px solid rgba(255,255,255,0.18); border-radius: 8px;
+        transition: background .15s, border-color .15s;
+      }
+      button:hover { background: rgba(139,92,246,0.18); border-color: #8b5cf6; }
+      button.ok { border-color: #22c55e; color: #86efac; }
+      button.err { border-color: #ef4444; color: #fca5a5; }
+    </style>
+    <button id="b">__LABEL__</button>
+    <script>
+      const text = __PAYLOAD__;
+      const btn = document.getElementById("b");
+      const original = btn.textContent;
+      function fallbackCopy() {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus(); ta.select();
+        let ok = false;
+        try { ok = document.execCommand("copy"); } catch (e) {}
+        document.body.removeChild(ta);
+        return ok;
+      }
+      btn.addEventListener("click", async () => {
+        let ok = false;
+        try { await navigator.clipboard.writeText(text); ok = true; }
+        catch (e) { ok = fallbackCopy(); }
+        btn.className = ok ? "ok" : "err";
+        btn.textContent = ok ? "✓ Skopiowano (__COUNT__)" : "⚠ Nie udało się skopiować";
+        setTimeout(() => { btn.className = ""; btn.textContent = original; }, 2000);
+      });
+    </script>
+    """
+    html = (
+        html.replace("__LABEL__", html_escape(label))
+        .replace("__PAYLOAD__", payload)
+        .replace("__COUNT__", str(count))
+    )
+    if hasattr(st, "iframe"):  # nowsze Streamlit: components.v1.html jest wycofywane
+        st.iframe(html, height=44)
+    else:
+        components.html(html, height=44)
 
 
 def _render_results(state: AppState) -> None:
@@ -1033,8 +1250,9 @@ def _render_export(df: pd.DataFrame, state: AppState) -> None:
             if st.button("Wyślij do OneDrive", use_container_width=True):
                 with st.spinner("Eksportowanie do OneDrive..."):
                     try:
+                        export_df = _optimize_pending(state, accepted_ok)
                         result = export_to_onedrive(
-                            accepted_df=accepted_ok,
+                            accepted_df=export_df,
                             webhook_url=WEBHOOK_URL_ONEDRIVE,
                         )
                         state.export_done = True
@@ -1081,13 +1299,7 @@ def _render_export(df: pd.DataFrame, state: AppState) -> None:
 
             btn1, btn2 = st.columns(2)
             with btn1:
-                st.button(
-                    "📋 Skopiuj EAN-y",
-                    key="copy_missing_eans",
-                    use_container_width=True,
-                    on_click=None,
-                    help="Użyj ikony 📋 w prawym górnym rogu pola powyżej",
-                )
+                render_copy_button(missing_eans_text, len(missing_eans_list))
             with btn2:
                 st.download_button(
                     "⬇️ Pobierz jako TXT",

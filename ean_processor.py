@@ -9,6 +9,7 @@ import io
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Callable, Optional
 
 import httpx
@@ -17,6 +18,9 @@ from PIL import Image
 from config import HTTP_TIMEOUT
 
 logger = logging.getLogger(__name__)
+
+# Ile batchy EAN-ów wysyłać do webhooka równocześnie
+WEBHOOK_PARALLEL = 4
 
 # ── Trzecie źródło: tabela PowerApps z linkami do miniaturek ───────────────
 # Miniaturki (thumbs, .webp) trzeba przekonwertować na pełne okładki (popups, .jpg).
@@ -232,38 +236,48 @@ def fetch_ean_urls_batch(
     webhook_url: str,
     batch_size: int = 50,
     progress_callback: Optional[Callable[[int, int], None]] = None,
+    max_parallel: int = WEBHOOK_PARALLEL,
 ) -> dict[str, dict]:
     """
-    Wysyła wszystkie EAN-y batchami, agreguje wyniki.
+    Wysyła wszystkie EAN-y batchami (równolegle), agreguje wyniki.
 
     Args:
         eans:              Lista kodów EAN.
         webhook_url:       URL webhooka Power Automate.
         batch_size:        Ile EAN-ów na jedno żądanie POST.
         progress_callback: Opcjonalna funkcja (done, total) do raportowania postępu.
+        max_parallel:      Ile batchy naraz (ustaw 1, jeśli Power Automate dławi).
 
     Returns:
         Słownik {ean: {"urls": [url1, ...], "name": "Nazwa produktu"}}.
         EAN-y bez grafik mają pustą listę urls.
     """
     result: dict[str, dict] = {}
-    total_batches = (len(eans) + batch_size - 1) // batch_size
+    batches = [eans[i : i + batch_size] for i in range(0, len(eans), batch_size)]
+    total_batches = len(batches)
 
-    with httpx.Client(follow_redirects=True) as client:
-        for batch_idx in range(total_batches):
-            batch = eans[batch_idx * batch_size : (batch_idx + 1) * batch_size]
-            logger.info("Batch %d/%d — %d EAN-ów", batch_idx + 1, total_batches, len(batch))
+    if batches:
+        workers = max(1, min(max_parallel, total_batches))
+        done = 0
+        with httpx.Client(follow_redirects=True) as client:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(_send_batch, batch, webhook_url, client): (n, batch)
+                    for n, batch in enumerate(batches, start=1)
+                }
+                for future in as_completed(future_map):
+                    n, batch = future_map[future]
+                    try:
+                        result.update(future.result())
+                        logger.info("Batch %d/%d gotowy — %d EAN-ów", n, total_batches, len(batch))
+                    except Exception as exc:
+                        logger.error("Batch %d nieudany: %s", n, exc)
+                        for ean in batch:
+                            result.setdefault(ean, {"urls": [], "name": ""})
 
-            try:
-                batch_result = _send_batch(batch, webhook_url, client)
-                result.update(batch_result)
-            except Exception as exc:
-                logger.error("Batch %d nieudany: %s", batch_idx + 1, exc)
-                for ean in batch:
-                    result.setdefault(ean, {"urls": [], "name": ""})
-
-            if progress_callback:
-                progress_callback(batch_idx + 1, total_batches)
+                    done += 1
+                    if progress_callback:
+                        progress_callback(done, total_batches)
 
     # Upewnij się, że każdy EAN ma wpis
     for ean in eans:

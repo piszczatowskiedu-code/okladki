@@ -14,6 +14,7 @@ import mimetypes
 import os
 import random
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Optional
@@ -26,6 +27,13 @@ from config import IMAGE_TIMEOUT, MAX_IMAGE_MB, MAX_WORKERS
 logger = logging.getLogger(__name__)
 
 MAX_IMAGE_BYTES = int(MAX_IMAGE_MB * 1024 * 1024)
+
+# ── Wydajność pobierania ───────────────────────────────────────────────────
+# Zamiast ograniczać liczbę wątków do liczby domen (przy jednym sklepie = 2
+# wątki), limitujemy liczbę RÓWNOLEGŁYCH żądań do jednej domeny.
+MIN_DOWNLOAD_WORKERS = 8   # minimalna pula wątków (niezależnie od MAX_WORKERS)
+PER_DOMAIN_LIMIT = 4       # max równoległych żądań do jednej domeny
+OPENLIBRARY_WORKERS = 8    # równoległe sprawdzanie OpenLibrary
 
 # ── Sprawdź dostępność curl_cffi (impersonacja TLS Chrome) ─────────────────
 
@@ -224,6 +232,21 @@ def validate_url(url: str) -> tuple[bool, str]:
 #  METODA 1: curl_cffi (preferowana — prawidłowy TLS fingerprint)
 # ══════════════════════════════════════════════════════════════════════════
 
+_thread_local = threading.local()
+
+
+def _curl_get(url: str, **kwargs: Any):
+    """GET przez sesję curl_cffi przypisaną do wątku (reużycie połączeń)."""
+    session = getattr(_thread_local, "curl_session", None)
+    if session is None:
+        try:
+            session = curl_requests.Session()
+            _thread_local.curl_session = session
+        except Exception:
+            return curl_requests.get(url, **kwargs)
+    return session.get(url, **kwargs)
+
+
 def _download_with_curl_cffi(
     url: str, timeout: float = IMAGE_TIMEOUT
 ) -> tuple[bytes, str]:
@@ -245,7 +268,7 @@ def _download_with_curl_cffi(
         "Sec-Fetch-Site": "cross-site",
     }
 
-    response = curl_requests.get(
+    response = _curl_get(
         url,
         headers=headers,
         impersonate=profile,
@@ -488,6 +511,19 @@ def _analyze_single(
 
 # ── Parallel analysis ──────────────────────────────────────────────────────
 
+def _analyze_throttled(
+    ean: str,
+    url: str,
+    name: str,
+    httpx_client: Optional[httpx.Client],
+    semaphore: threading.Semaphore,
+) -> dict[str, Any]:
+    """Analiza jednego obrazu z limitem równoległych żądań do domeny."""
+    with semaphore:
+        _random_delay(10, 80)  # drobny jitter w wątku roboczym (nie w głównym)
+        return _analyze_single(ean, url, name, httpx_client)
+
+
 def analyze_images_parallel(
     eans: list[str],
     ean_url_map: dict[str, dict],
@@ -498,11 +534,11 @@ def analyze_images_parallel(
     Automatycznie sprawdza OpenLibrary jako fallback jeśli brak URL z Power Automate.
 
     Strategia pobierania:
-    1. curl_cffi z impersonacją Chrome (TLS fingerprint)
+    1. curl_cffi z impersonacją Chrome (TLS fingerprint), sesja per wątek
     2. Fallback na httpx z rotacją nagłówków
     3. Retry z rosnącym opóźnieniem przy 403/429
-    4. Interleaving domen — rozkłada obciążenie
-    5. OpenLibrary fallback dla brakujących grafik
+    4. Interleaving domen + limit równoległych żądań na domenę
+    5. OpenLibrary fallback (równolegle) dla brakujących grafik
 
     Args:
         eans:              Lista EAN-ów (zachowuje kolejność).
@@ -512,26 +548,44 @@ def analyze_images_parallel(
     Returns:
         Lista słowników — jeden rekord na (EAN, URL).
     """
-    from ean_processor import check_openlibrary_cover  # Import dodany dla OpenLibrary
-    
+    from ean_processor import check_openlibrary_cover
+
+    # ── OpenLibrary fallback — równolegle, tylko dla EAN-ów bez URL-i ──
+    missing_eans = [e for e in eans if not ean_url_map.get(e, {}).get("urls")]
+    openlibrary_urls: dict[str, str] = {}
+    if missing_eans:
+        logger.info(
+            "Brak URL dla %d EAN-ów — sprawdzam OpenLibrary (równolegle)...",
+            len(missing_eans),
+        )
+        with ThreadPoolExecutor(
+            max_workers=min(OPENLIBRARY_WORKERS, len(missing_eans))
+        ) as ol_pool:
+            ol_futures = {
+                ol_pool.submit(check_openlibrary_cover, e): e for e in missing_eans
+            }
+            for fut in as_completed(ol_futures):
+                try:
+                    found = fut.result()
+                except Exception:
+                    found = None
+                if found:
+                    openlibrary_urls[ol_futures[fut]] = found
+
     # Buduj listę zadań
     tasks: list[tuple[str, Optional[str], str, bool]] = []  # (ean, url, name, from_openlibrary)
-    
+
     for ean in eans:
         entry = ean_url_map.get(ean, {"urls": [], "name": ""})
-        urls = entry.get("urls", [])
+        urls = list(entry.get("urls", []))
         name = entry.get("name", "")
-        
-        # ── NOWE: Fallback do OpenLibrary jeśli brak URL ──
+
         openlibrary_used = False
-        if not urls:
-            logger.info(f"🔍 Brak URL dla {ean}, sprawdzam OpenLibrary...")
-            openlibrary_url = check_openlibrary_cover(ean)
-            if openlibrary_url:
-                urls = [openlibrary_url]
-                openlibrary_used = True
-                logger.info(f"✓ Użyto OpenLibrary dla {ean}")
-        
+        if not urls and ean in openlibrary_urls:
+            urls = [openlibrary_urls[ean]]
+            openlibrary_used = True
+            logger.info("Użyto OpenLibrary dla %s", ean)
+
         if urls:
             for url in urls:
                 tasks.append((ean, url, name, openlibrary_used))
@@ -566,14 +620,18 @@ def analyze_images_parallel(
     if not url_tasks:
         return records
 
+    def _domain(url: str) -> str:
+        try:
+            return urlparse(url).netloc
+        except Exception:
+            return "unknown"
+
     # Interleaving domen
     domain_groups: dict[str, list[tuple[str, str, str, bool]]] = {}
     for ean, url, name, openlibrary_used in url_tasks:
-        try:
-            domain = urlparse(url).netloc
-        except Exception:
-            domain = "unknown"
-        domain_groups.setdefault(domain, []).append((ean, url, name, openlibrary_used))
+        domain_groups.setdefault(_domain(url), []).append(
+            (ean, url, name, openlibrary_used)
+        )
 
     for domain_task_list in domain_groups.values():
         random.shuffle(domain_task_list)
@@ -591,6 +649,16 @@ def analyze_images_parallel(
                 next_round.append(it)
         domain_iters = next_round
 
+    # Pula wątków: limit na domenę zamiast „2 wątki przy jednej domenie”
+    domain_semaphores = {
+        d: threading.Semaphore(PER_DOMAIN_LIMIT) for d in domain_groups
+    }
+    effective_workers = max(1, min(
+        max(MAX_WORKERS, MIN_DOWNLOAD_WORKERS),
+        PER_DOMAIN_LIMIT * len(domain_groups),
+        len(interleaved),
+    ))
+
     # Klient httpx jako fallback (lub jedyna metoda gdy brak curl_cffi)
     httpx_client: Optional[httpx.Client] = None
     try:
@@ -599,32 +667,29 @@ def analyze_images_parallel(
             timeout=httpx.Timeout(IMAGE_TIMEOUT, connect=10.0),
             http2=HTTP2_AVAILABLE,
             limits=httpx.Limits(
-                max_connections=MAX_WORKERS + 2,
-                max_keepalive_connections=MAX_WORKERS,
+                max_connections=effective_workers + 2,
+                max_keepalive_connections=effective_workers,
                 keepalive_expiry=30.0,
             ),
             headers={},  # Czyste — nagłówki per-request
         )
 
-        effective_workers = min(MAX_WORKERS, max(2, len(domain_groups)))
-
         with ThreadPoolExecutor(max_workers=effective_workers) as executor:
             future_map = {}
             for task_ean, task_url, task_name, openlibrary_used in interleaved:
-                _random_delay(20, 150)
                 future = executor.submit(
-                    _analyze_single,
+                    _analyze_throttled,
                     task_ean,
                     task_url,
                     task_name,
                     httpx_client,
+                    domain_semaphores[_domain(task_url)],
                 )
                 future_map[future] = (task_ean, task_url, task_name, openlibrary_used)
 
             for future in as_completed(future_map):
                 try:
                     rec = future.result()
-                    # Dodaj flagę OpenLibrary do rekordu
                     ean, url, name, openlibrary_used = future_map[future]
                     rec["_openlibrary"] = openlibrary_used
                 except Exception as exc:
