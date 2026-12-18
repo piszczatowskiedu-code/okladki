@@ -1033,9 +1033,9 @@ def _render_results(state: AppState) -> None:
     _count_placeholder = _count_col.empty()
 
     with _cb_col1:
-        show_rejected = st.checkbox("Pokaż odrzucone", value=True)
+        show_rejected = st.checkbox("Pokaż odrzucone", value=False)
     with _cb_col2:
-        show_missing = st.checkbox("Pokaż brak grafik", value=True)
+        show_missing = st.checkbox("Pokaż brak grafik", value=False)
 
     if not show_rejected:
         filtered_df = filtered_df[
