@@ -40,8 +40,8 @@ from image_optimizer import (
 
 # ── Constants ──────────────────────────────────────────────────────────────
 MAX_EANS = 500
-CARDS_PER_ROW = 5
-ITEMS_PER_PAGE = 50
+CARDS_PER_ROW = 6
+ITEMS_PER_PAGE = 48  # 8 pełnych rzędów po 6 kart
 TEXTAREA_HEIGHT = 180
 
 # Auto-reject: minimalna długość KRÓTSZEGO boku okładki (px)
@@ -293,8 +293,14 @@ def render_product_card_html(row: pd.Series, is_rejected: bool) -> str:
     rejected_class = "rejected" if is_rejected else ""
 
     # Optimized badge
-    opt_badge = "<span class='badge badge-opt'>⚡ OPT</span>" if was_optimized else ""
-    up_badge = "<span class='badge badge-opt'>🔍 UP</span>" if was_upscaled else ""
+    opt_badge = (
+        "<span class='badge badge-opt' title='Zoptymalizowano'>⚡</span>"
+        if was_optimized else ""
+    )
+    up_badge = (
+        "<span class='badge badge-opt' title='Powiększono do minimum'>🔍</span>"
+        if was_upscaled else ""
+    )
 
     # Image area
     if status == "OK" and url:
@@ -319,22 +325,24 @@ def render_product_card_html(row: pd.Series, is_rejected: bool) -> str:
             "</div>"
         )
 
-    # Meta section — before/after if optimized, otherwise just current
-    if (was_optimized or was_upscaled) and (resolution_before or file_size_before):
-        meta_html = _render_before_after_meta(
+    # Meta: bieżące wartości (po optymalizacji) w jednym wierszu
+    meta_parts: list[str] = []
+    if resolution:
+        meta_parts.append(f"<span class='card-meta-item'>📐 {resolution}</span>")
+    if file_size:
+        meta_parts.append(f"<span class='card-meta-item'>💾 {file_size}</span>")
+    if extension:
+        meta_parts.append(f"<span class='card-meta-item'>🗂 {extension}</span>")
+    meta_html = (
+        f"<div class='card-meta'>{''.join(meta_parts)}</div>" if meta_parts else ""
+    )
+
+    # Dodatkowy wiersz „było: …” tylko dla zmienionych grafik
+    before_html = ""
+    if was_optimized or was_upscaled:
+        before_html = _render_before_row(
             resolution_before, file_size_before, extension_before,
             resolution, file_size, extension,
-        )
-    else:
-        meta_parts: list[str] = []
-        if resolution:
-            meta_parts.append(f"<span class='card-meta-item'>📐 {resolution}</span>")
-        if file_size:
-            meta_parts.append(f"<span class='card-meta-item'>💾 {file_size}</span>")
-        if extension:
-            meta_parts.append(f"<span class='card-meta-item'>🗂 {extension}</span>")
-        meta_html = (
-            f"<div class='card-meta'>{''.join(meta_parts)}</div>" if meta_parts else ""
         )
 
     # Error line
@@ -344,12 +352,12 @@ def render_product_card_html(row: pd.Series, is_rejected: bool) -> str:
         error_html = f"<div class='card-error'>⚠️ {short_err}</div>"
 
     name_html = (
-        f"<div class='card-name'>{name}</div>" if name else ""
+        f"<div class='card-name' title='{name}'>{name}</div>" if name else ""
     )
 
     return (
         f"<div class='product-card {status_class} {rejected_class}'>"
-        f"  {image_html}"
+        f"  <div class='card-media'>{image_html}</div>"
         f"  <div class='card-body'>"
         f"    <div class='card-header'>"
         f"      <span class='card-ean'>{ean}</span>"
@@ -357,81 +365,57 @@ def render_product_card_html(row: pd.Series, is_rejected: bool) -> str:
         f"    </div>"
         f"    {name_html}"
         f"    {meta_html}"
+        f"    {before_html}"
         f"    {error_html}"
         f"  </div>"
         f"</div>"
     )
 
 
-def _render_before_after_meta(
+def _render_before_row(
     res_before: str, size_before: str, ext_before: str,
     res_after: str, size_after: str, ext_after: str,
 ) -> str:
-    """Renders a compact before/after comparison table for image metadata."""
-    rows_html = ""
-
+    """Jeden kompaktowy wiersz „było: 485×745 · 62.8 KB” — tylko pola, które się zmieniły."""
+    changed: list[str] = []
     if res_before and res_after and res_before != res_after:
-        rows_html += (
-            f"<tr>"
-            f"<td class='meta-label'>📐</td>"
-            f"<td class='meta-before'>{res_before}</td>"
-            f"<td class='meta-arrow'>→</td>"
-            f"<td class='meta-after'>{res_after}</td>"
-            f"</tr>"
-        )
-    elif res_after:
-        rows_html += (
-            f"<tr>"
-            f"<td class='meta-label'>📐</td>"
-            f"<td class='meta-before' colspan='3'>{res_after}</td>"
-            f"</tr>"
-        )
-
+        changed.append(res_before)
     if size_before and size_after and size_before != size_after:
-        rows_html += (
-            f"<tr>"
-            f"<td class='meta-label'>💾</td>"
-            f"<td class='meta-before'>{size_before}</td>"
-            f"<td class='meta-arrow'>→</td>"
-            f"<td class='meta-after'>{size_after}</td>"
-            f"</tr>"
-        )
-    elif size_after:
-        rows_html += (
-            f"<tr>"
-            f"<td class='meta-label'>💾</td>"
-            f"<td class='meta-before' colspan='3'>{size_after}</td>"
-            f"</tr>"
-        )
-
+        changed.append(size_before)
     if ext_before and ext_after and ext_before != ext_after:
-        rows_html += (
-            f"<tr>"
-            f"<td class='meta-label'>🗂</td>"
-            f"<td class='meta-before'>{ext_before}</td>"
-            f"<td class='meta-arrow'>→</td>"
-            f"<td class='meta-after'>{ext_after}</td>"
-            f"</tr>"
-        )
-    elif ext_after:
-        rows_html += (
-            f"<tr>"
-            f"<td class='meta-label'>🗂</td>"
-            f"<td class='meta-before' colspan='3'>{ext_after}</td>"
-            f"</tr>"
-        )
-
-    if not rows_html:
+        same_family = {ext_before.upper(), ext_after.upper()} <= {"JPG", "JPEG"}
+        if not same_family:
+            changed.append(f"{ext_before}→{ext_after}")
+    if not changed:
         return ""
-
     return (
-        f"<div class='meta-comparison'>"
-        f"<table class='meta-table'>{rows_html}</table>"
-        f"</div>"
+        "<div class='card-meta-before' title='Wartości oryginału'>"
+        f"<b>było</b>{' · '.join(changed)}</div>"
     )
 
 
 # ── CSS loader ─────────────────────────────────────────────────────────────
+# Nakładka na styles/main.css: kafelki o STAŁEJ wysokości, kompaktowe pod 6 kolumn.
+CARD_LAYOUT_CSS = """
+.product-card{display:flex;flex-direction:column;height:344px;overflow:hidden;box-sizing:border-box}
+.product-card .card-media{flex:0 0 210px;height:210px;display:flex;align-items:center;justify-content:center;overflow:hidden;background:rgba(0,0,0,.22)}
+.product-card .card-media>a{display:flex!important;align-items:center;justify-content:center;width:100%;height:100%}
+.product-card .card-media .card-image{width:auto!important;height:auto!important;max-width:100%!important;max-height:100%!important;object-fit:contain!important;aspect-ratio:auto!important}
+.product-card .card-media .card-placeholder{width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.product-card .card-body{flex:1 1 auto;min-height:0;padding:.55rem .7rem .6rem!important;display:flex;flex-direction:column;gap:.3rem;overflow:hidden}
+.product-card .card-header{display:flex;align-items:center;justify-content:space-between;gap:.35rem;flex-wrap:nowrap;margin:0!important}
+.product-card .card-ean{font-size:.78rem!important;white-space:nowrap}
+.product-card .card-badges{display:flex;gap:.25rem;flex:none}
+.product-card .badge{font-size:.6rem!important;padding:.1rem .35rem!important;white-space:nowrap}
+.product-card .card-name{font-size:.74rem!important;line-height:1.3!important;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:2.6em;margin:0!important}
+.product-card .card-meta{display:flex;flex-wrap:wrap;gap:.15rem .6rem;margin:0!important}
+.product-card .card-meta-item{white-space:nowrap;font-size:.68rem!important}
+.product-card .card-meta-before{font-size:.66rem;line-height:1.2;color:var(--text-muted,#8b8fa3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.product-card .card-meta-before b{font-weight:600;text-transform:uppercase;letter-spacing:.04em;margin-right:.35rem;color:#a78bfa;font-size:.6rem}
+.product-card .card-error{font-size:.66rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+"""
+
+
 def load_css() -> None:
     if CSS_FILE.is_file():
         st.markdown(
@@ -440,6 +424,8 @@ def load_css() -> None:
         )
     else:
         logger.warning("CSS file not found at %s", CSS_FILE)
+    # Nakładka kart po main.css, żeby miała pierwszeństwo
+    st.markdown(f"<style>{CARD_LAYOUT_CSS}</style>", unsafe_allow_html=True)
 
 
 # ── Optimization config panel ─────────────────────────────────────────────
@@ -1111,35 +1097,55 @@ def _render_results(state: AppState) -> None:
             "<div style='margin-top:1.5rem;border-top:1px solid var(--border);padding-top:1rem'></div>",
             unsafe_allow_html=True,
         )
-        pg_prev, pg_input, pg_next, pg_info = st.columns([1, 2, 1, 4])
-        with pg_prev:
-            if st.button("← Poprzednia", use_container_width=True, disabled=(page <= 1), key="btn_prev_page"):
-                st.session_state[_page_key] = page - 1
-                st.rerun()
-        with pg_input:
-            new_page = st.number_input(
-                "Przejdź do strony",
+
+        def _set_page(target: int) -> None:
+            st.session_state[_page_key] = max(1, min(int(target), total_pages))
+
+        def _on_page_input() -> None:
+            _set_page(st.session_state["num_page_input"])
+
+        # Pole numeru strony ma własny stan (key) — bez tej synchronizacji
+        # po kliknięciu „Następna” cofało stronę do starej wartości pola.
+        st.session_state["num_page_input"] = page
+
+        # Jeden równy rząd: [← Poprzednia] [ 2 ] z N [Następna →]
+        _, c_prev, c_num, c_total, c_next, _ = st.columns(
+            [2.2, 1.7, 1.1, 1.1, 1.7, 2.2], gap="small"
+        )
+        with c_prev:
+            st.button(
+                "← Poprzednia",
+                key="btn_prev_page",
+                use_container_width=True,
+                disabled=(page <= 1),
+                on_click=_set_page,
+                args=(page - 1,),
+            )
+        with c_num:
+            st.number_input(
+                "Numer strony",
                 min_value=1,
                 max_value=total_pages,
-                value=page,
                 step=1,
                 key="num_page_input",
-                help=f"Strona 1–{total_pages} ({ITEMS_PER_PAGE} kart/stronę)",
+                label_visibility="collapsed",
+                on_change=_on_page_input,
             )
-            if new_page != page:
-                st.session_state[_page_key] = int(new_page)
-                st.rerun()
-        with pg_next:
-            if st.button("Następna →", use_container_width=True, disabled=(page >= total_pages), key="btn_next_page"):
-                st.session_state[_page_key] = page + 1
-                st.rerun()
-        with pg_info:
+        with c_total:
             st.markdown(
-                f"<p style='color:var(--text-secondary);font-size:0.85rem;line-height:2.4rem;margin:0'>"
-                f"Strona <strong style='color:var(--text-primary)'>{page}</strong>"
-                f" z <strong style='color:var(--text-primary)'>{total_pages}</strong>"
-                f" &nbsp;·&nbsp; {ITEMS_PER_PAGE} kart/stronę</p>",
+                f"<p style='color:var(--text-secondary);font-size:0.9rem;"
+                f"line-height:2.5rem;margin:0;white-space:nowrap'>"
+                f"z <strong style='color:var(--text-primary)'>{total_pages}</strong></p>",
                 unsafe_allow_html=True,
+            )
+        with c_next:
+            st.button(
+                "Następna →",
+                key="btn_next_page",
+                use_container_width=True,
+                disabled=(page >= total_pages),
+                on_click=_set_page,
+                args=(page + 1,),
             )
 
     st.markdown("</div>", unsafe_allow_html=True)
